@@ -8,3 +8,5 @@ build/
 output.mp4
 test_clips/
 .DS_Store
+.env
+.env.*
