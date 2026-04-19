@@ -98,20 +98,54 @@ def _ffmpeg_render(
             clip_path = tmpdir_path / f"clip_{i:03d}.mp4"
             duration = round(end - start, 3)
 
-            # Scale + pad to 1080x1920 (9:16 vertical) — centers clips with
-            # different aspect ratios instead of leaving empty space
-            scale_pad = (
-                "scale=1080:1920:force_original_aspect_ratio=decrease,"
-                "pad=1080:1920:(ow-iw)/2:(oh-ih)/2:black,"
-                "setsar=1"
-            )
+            # Speed adjustment
+            speed = getattr(interval, "speed", 1.0) or 1.0
+            speed = max(0.25, min(speed, 8.0))  # clamp to sane range
+
+            # Build video filter chain
+            vf_parts = [
+                "scale=1080:1920:force_original_aspect_ratio=decrease",
+                "pad=1080:1920:(ow-iw)/2:(oh-ih)/2:black",
+                "setsar=1",
+            ]
+            af_parts = []
+
+            if speed != 1.0:
+                vf_parts.append(f"setpts=PTS/{speed}")
+                # Audio speed: atempo only supports 0.5-2.0, chain for higher
+                remaining = speed
+                while remaining > 2.0:
+                    af_parts.append("atempo=2.0")
+                    remaining /= 2.0
+                if remaining != 1.0:
+                    af_parts.append(f"atempo={remaining:.4f}")
+
+            # Transition: add fade in/out for crossfade or fade_black
+            transition = getattr(interval, "transition", None)
+            t_dur = getattr(interval, "transition_duration", 0.5) or 0.5
+            if transition == "fade_black":
+                vf_parts.append(f"fade=t=in:st=0:d={t_dur}")
+                af_parts.insert(0, f"afade=t=in:st=0:d={t_dur}")
+            elif transition == "crossfade" and temp_clips:
+                # Crossfade: fade in this clip (the previous clip's fade-out
+                # is handled by appending a fade-out to the prior clip)
+                vf_parts.append(f"fade=t=in:st=0:d={t_dur}")
+                af_parts.insert(0, f"afade=t=in:st=0:d={t_dur}")
+                # Add fade-out to the previous clip
+                _add_fade_out(temp_clips[-1], t_dur, tmpdir_path)
+
+            vf = ",".join(vf_parts)
             cmd = [
                 "ffmpeg", "-y",
                 "-ss", str(start),
                 "-i", str(src),
                 "-t", str(duration),
                 "-map", "0:v:0", "-map", "0:a:0?",
-                "-vf", scale_pad,
+                "-vf", vf,
+            ]
+            if af_parts:
+                cmd += ["-af", ",".join(af_parts)]
+            cmd += [
                 "-c:v", "libx264", "-c:a", "aac",
                 "-avoid_negative_ts", "make_zero",
                 str(clip_path),
@@ -167,6 +201,39 @@ def _resolve_source(
     return None
 
 
+def _add_fade_out(clip_path: Path, fade_dur: float, tmpdir: Path) -> None:
+    """Re-encode the last clip with a fade-out for crossfade transitions."""
+    try:
+        faded = clip_path.parent / f"{clip_path.stem}_faded.mp4"
+        cmd = [
+            "ffmpeg", "-y",
+            "-i", str(clip_path),
+            "-vf", f"fade=t=out:st=0:d={fade_dur}:alpha=0",
+            "-af", f"afade=t=out:st=0:d={fade_dur}",
+            "-c:v", "libx264", "-c:a", "aac",
+            str(faded),
+        ]
+        # Get clip duration to set fade start correctly
+        dur = get_video_duration(clip_path)
+        fade_start = max(0, dur - fade_dur)
+        cmd = [
+            "ffmpeg", "-y",
+            "-i", str(clip_path),
+            "-vf", f"fade=t=out:st={fade_start}:d={fade_dur}",
+            "-af", f"afade=t=out:st={fade_start}:d={fade_dur}",
+            "-c:v", "libx264", "-c:a", "aac",
+            str(faded),
+        ]
+        result = subprocess.run(cmd, capture_output=True, text=True)
+        if result.returncode == 0 and faded.stat().st_size > 1000:
+            # Replace original clip with faded version
+            faded.rename(clip_path)
+        else:
+            logger.warning(f"Fade-out failed: {result.stderr[:200]}")
+    except Exception as e:
+        logger.warning(f"Fade-out skipped: {e}")
+
+
 def _concat_clips(clips: list[Path], tmpdir: Path) -> Path:
     if len(clips) == 1:
         return clips[0]
@@ -211,40 +278,95 @@ def _burn_subtitles(
         video = VideoFileClip(str(video_path))
         w, h = video.size  # e.g. 1080x1920
 
-        # Load PingFang SC Medium — supports Chinese + English, clean modern look
+        # Load PingFang SC Medium — clean sans-serif matching InShot style
         _font_path = "/System/Library/Fonts/PingFang.ttc"
-        _font_size = max(42, int(h * 0.028))  # ~54px at 1920h
+        _font_size = max(28, int(h * 0.020))  # ~38px at 1920h — compact like InShot
         try:
             font = ImageFont.truetype(_font_path, size=_font_size, index=1)
         except Exception:
             font = ImageFont.truetype("Arial", size=_font_size)
 
-        # Regex to strip emoji (PingFang can't render them)
+        # Load Apple Color Emoji for emoji rendering
+        _emoji_font_path = "/System/Library/Fonts/Apple Color Emoji.ttc"
+        _emoji_size = int(_font_size * 0.9)
+        try:
+            emoji_font = ImageFont.truetype(_emoji_font_path, size=_emoji_size)
+        except Exception:
+            emoji_font = None
+
         _emoji_re = re.compile(
-            "[\U0001F600-\U0001F64F\U0001F300-\U0001F5FF\U0001F680-\U0001F6FF"
+            "([\U0001F600-\U0001F64F\U0001F300-\U0001F5FF\U0001F680-\U0001F6FF"
             "\U0001F900-\U0001F9FF\U0001FA00-\U0001FA6F\U0001FA70-\U0001FAFF"
             "\U00002702-\U000027B0\U0000FE00-\U0000FE0F\U0000200D"
-            "\U00002600-\U000026FF\U00002700-\U000027BF]+", re.UNICODE)
-
-        def _clean_text(t: str) -> str:
-            return _emoji_re.sub("", t).strip()
+            "\U00002600-\U000026FF\U00002700-\U000027BF]+)", re.UNICODE)
 
         def _make_text_overlay(text: str, duration: float) -> VideoClip:
-            """Render InShot-style text overlay as a transparent RGBA clip."""
-            text = _clean_text(text)
+            """Render InShot-style text overlay: compact white text, centered, with emoji."""
+            text = text.strip()
             if not text:
                 return None
+
+            # Split text and emoji parts for separate rendering
+            lines = text.split("\n")
+
             # Pre-render the text image once
             tmp = Image.new("RGBA", (w, h), (0, 0, 0, 0))
             draw = ImageDraw.Draw(tmp)
-            cx, cy = w // 2, int(h * 0.60)
+            cx = w // 2
+            cy = int(h * 0.50)  # center of frame, matching InShot style
 
-            # Subtle drop shadow
-            draw.text((cx + 2, cy + 2), text, font=font,
-                      fill=(0, 0, 0, 100), anchor="mm", align="center")
-            # White text
-            draw.text((cx, cy), text, font=font,
-                      fill=(255, 255, 255, 240), anchor="mm", align="center")
+            # Calculate total block height for centering
+            line_height = int(_font_size * 1.4)
+            total_height = line_height * len(lines)
+            start_y = cy - total_height // 2
+
+            # Measure max text width for background pill
+            max_text_w = 0
+            for line in lines:
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    bbox = draw.textbbox((0, 0), line, font=font, anchor="mm")
+                    tw = bbox[2] - bbox[0]
+                    max_text_w = max(max_text_w, tw)
+                except Exception:
+                    max_text_w = max(max_text_w, len(line) * _font_size)
+
+            # Draw semi-transparent dark pill behind text for readability
+            pill_pad_x = int(_font_size * 0.8)
+            pill_pad_y = int(_font_size * 0.4)
+            pill_x1 = cx - max_text_w // 2 - pill_pad_x
+            pill_y1 = start_y - line_height // 2 - pill_pad_y
+            pill_x2 = cx + max_text_w // 2 + pill_pad_x
+            pill_y2 = start_y + total_height - line_height // 2 + pill_pad_y
+            pill_radius = int(_font_size * 0.4)
+            draw.rounded_rectangle(
+                [pill_x1, pill_y1, pill_x2, pill_y2],
+                radius=pill_radius,
+                fill=(0, 0, 0, 90),  # subtle dark background
+            )
+
+            for i, line in enumerate(lines):
+                line_y = start_y + i * line_height
+                line = line.strip()
+                if not line:
+                    continue
+
+                # Check if line is pure emoji
+                stripped = _emoji_re.sub("", line).strip()
+                if not stripped and emoji_font:
+                    # Pure emoji line — render with emoji font
+                    try:
+                        draw.text((cx, line_y), line, font=emoji_font,
+                                  fill=(255, 255, 255, 255), anchor="mm", align="center")
+                    except Exception:
+                        draw.text((cx, line_y), line, font=font,
+                                  fill=(255, 255, 255, 240), anchor="mm", align="center")
+                else:
+                    # White text — no shadow needed with pill background
+                    draw.text((cx, line_y), line, font=font,
+                              fill=(255, 255, 255, 245), anchor="mm", align="center")
 
             frame_array = __import__("numpy").array(tmp)
 

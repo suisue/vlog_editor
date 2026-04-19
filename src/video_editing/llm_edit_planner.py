@@ -52,31 +52,42 @@ Design a compelling {target_duration}-second edit from the shots above.
 
 CRITICAL RULES:
 
-1. CHRONOLOGICAL ORDER: The source files are named with timestamps (e.g. DJI_20260218070552).
-   The edit MUST follow the real-world chronological order of the footage.
-   Do NOT rearrange clips out of time order. This is a vlog — it tells a story through the day.
+1. ORDERING: Generally follow chronological order to tell the day's story,
+   but you MAY rearrange clips if it creates a better narrative flow.
+   Use your judgment — the edit should feel natural and make sense.
 
-2. USE ALL SOURCE FILES: You MUST include at least one clip from EVERY source file listed above.
-   The user filmed these intentionally — skipping files means missing parts of their day.
-   Spread the {target_duration}s budget across all files proportionally.
+2. USE SOURCE FILES SMARTLY: Include clips from most source files, but skip files
+   that are redundant. If multiple clips show the same thing (e.g. 3 clips of walking
+   on the street), pick the BEST one or two and skip the rest. Between similar clips,
+   insert a different shot (e.g. a scenic view, close-up, or cutaway) for variety.
+   Do NOT include 3 similar walking clips back-to-back.
 
-3. TEXT OVERLAYS — MINIMALIST, TIMESTAMP-ANCHORED: Add short text overlays to
+3. TEXT OVERLAYS — INSHOT STYLE, MULTI-LINE: Add text overlays to
    the MAJORITY of clips (at least 60-70% of intervals should have text_overlay).
-   Text MUST be a minimalist label describing the specific moment/activity shown:
-   "morning coffee", "subway ride", "golden hour", "rooftop view"
-   Do NOT add random commentary, reactions, or emoji-heavy decorative text.
-   Each overlay should feel like a timestamp marker — grounding the viewer in time and place.
-   Match the text style described in the style reference above.
+   Format MUST be exactly like this (multi-line, centered):
+     "6:30AM\nOn my way\n❄️"
+     "9:00AM\nAt the office\n😊"
+     "12:00PM\nLunch break\n🍜"
+   Line 1: Time of day — ROUND to the nearest :00 or :30 (e.g. 8:00AM, 9:30AM, NOT 8:43AM)
+   Line 2: Short activity label — "morning coffee", "subway ride", "golden hour"
+   Line 3: A single emoji that matches the mood/activity
 
 4. TIMESTAMPS: Each interval's start/end MUST be within that source file's duration.
    Use the EXACT source_file paths listed above — do NOT invent paths.
 
-5. CLIP LENGTH: Each clip should be roughly {avg_clip_duration}s.
-   Total interval durations must sum to approximately {target_duration}s.
+5. SPEED: For long office/desk/indoor working clips, use "speed": 2.0 or 3.0
+   to create a timelapse effect. This is common in vlogs — show 30 seconds of
+   desk work sped up into 5-8 seconds. Keep speed at 1.0 for walking, scenery, and transitions.
 
-6. NO AUDIO: Output will have background music only — no speech.
+6. TRANSITIONS: Add "transition": "crossfade" when switching between indoor and
+   outdoor scenes. Use "transition": "fade_black" for major time jumps (e.g. morning → afternoon).
+   Leave transition as null for cuts within the same location.
 
-7. VARIETY: Vary shot types — don't use the same framing back-to-back.
+7. CLIP LENGTH: Each clip should be roughly {avg_clip_duration}s (after speed adjustment).
+   Total output duration must sum to approximately {target_duration}s.
+   Remember: a 10s clip at speed=2.0 plays in 5s of output time.
+
+8. VARIETY: Vary shot types — don't use the same framing back-to-back.
 
 Return a JSON object with EXACTLY this structure:
 
@@ -87,9 +98,12 @@ Return a JSON object with EXACTLY this structure:
       "start": <float — start time in the source video>,
       "end": <float — end time in the source video>,
       "reason": "<why this shot was chosen>",
-      "text_overlay": <string or null — short stylish text to display, use on most clips>,
+      "text_overlay": <string or null — "8:00AM\nMorning coffee\n☕" format>,
       "text_start_offset": <float — seconds after clip start to show text, e.g. 0.3>,
-      "text_duration": <float — seconds the text stays visible, e.g. 1.5>
+      "text_duration": <float — seconds the text stays visible, e.g. 1.5>,
+      "transition": <"crossfade" | "fade_black" | null — transition BEFORE this clip>,
+      "transition_duration": <float — transition duration in seconds, e.g. 0.5>,
+      "speed": <float — 1.0=normal, 2.0=2x fast for office/desk clips, 3.0=timelapse>
     }}
   ]
 }}
@@ -108,6 +122,7 @@ def llm_plan_edit(
     footage_files: list[Path],
     target_duration: float = 60.0,
     stub: bool = False,
+    skip_regions: dict[str, list[tuple[float, float]]] | None = None,
 ) -> EditPlan:
     """Generate an EditPlan using Claude reasoning over style + shots."""
     if stub:
@@ -116,7 +131,7 @@ def llm_plan_edit(
     if not shot_list:
         raise ValueError("Cannot plan edit — shot list is empty")
 
-    prompt = _build_prompt(style_profile, style_notes, shot_list, footage_files, target_duration)
+    prompt = _build_prompt(style_profile, style_notes, shot_list, footage_files, target_duration, skip_regions)
 
     logger.info(f"Generating edit plan with {PLANNER_MODEL} (target={target_duration}s)...")
 
@@ -154,16 +169,18 @@ def edit_plan_to_srt(edit_plan: EditPlan) -> str:
 
     for interval in edit_plan.intervals:
         clip_dur = interval.end - interval.start
+        speed = interval.speed if interval.speed and interval.speed > 0 else 1.0
+        output_clip_dur = clip_dur / speed  # sped-up clips are shorter in output
         if interval.text_overlay:
             t_start = output_time + (interval.text_start_offset or 0.5)
-            t_end = min(t_start + (interval.text_duration or 2.0), output_time + clip_dur - 0.1)
+            t_end = min(t_start + (interval.text_duration or 2.0), output_time + output_clip_dur - 0.1)
             if t_end > t_start:
                 entries.append(
                     f"{entry_id}\n{_srt_time(t_start)} --> {_srt_time(t_end)}\n"
                     f"{interval.text_overlay}\n"
                 )
                 entry_id += 1
-        output_time += clip_dur
+        output_time += output_clip_dur
 
     return "\n".join(entries)
 
@@ -178,6 +195,7 @@ def _build_prompt(
     shots: list[ShotEntry],
     footage_files: list[Path],
     target_duration: float,
+    skip_regions: dict[str, list[tuple[float, float]]] | None = None,
 ) -> str:
     # Build source files list with durations
     from shared.utils.ffmpeg import get_video_duration
@@ -203,6 +221,21 @@ def _build_prompt(
             f"{s.get('description', '')}"
         )
 
+    # Add skip regions warning if there are overlapping clips
+    skip_text = ""
+    if skip_regions:
+        skip_lines = []
+        for filepath, regions in skip_regions.items():
+            fname = Path(filepath).name
+            for start, end in regions:
+                skip_lines.append(f"  SKIP {fname} from {start:.1f}s to {end:.1f}s (duplicate of previous clip)")
+        if skip_lines:
+            skip_text = (
+                "\n\n━━ DUPLICATE REGIONS (DO NOT USE) ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━\n"
+                + "\n".join(skip_lines)
+                + "\nThese time ranges overlap with other footage. Do NOT select intervals in these ranges."
+            )
+
     return _PROMPT_TEMPLATE.format(
         target_duration=target_duration,
         style_notes=style_notes or "No style reference — use clean, fast-paced editing.",
@@ -212,7 +245,7 @@ def _build_prompt(
         subtitle_position=style.subtitle_position,
         source_files_text="\n".join(source_lines) if source_lines else "  No source files.",
         shot_list_text="\n".join(shot_lines) if shot_lines else "  No shots available.",
-    )
+    ) + skip_text
 
 
 def _parse_edit_plan(
@@ -235,6 +268,9 @@ def _parse_edit_plan(
                 text_overlay=iv.get("text_overlay") or None,
                 text_start_offset=float(iv.get("text_start_offset", 0.5)),
                 text_duration=float(iv.get("text_duration", 2.0)),
+                transition=iv.get("transition") or None,
+                transition_duration=float(iv.get("transition_duration", 0.5)),
+                speed=float(iv.get("speed", 1.0)),
             ))
         total = round(sum(iv.end - iv.start for iv in intervals), 2)
         logger.info(f"Edit plan: {len(intervals)} clips, {total}s total")
@@ -266,7 +302,19 @@ def _stub_edit_plan(
     intervals: list[EditInterval] = []
     accumulated = 0.0
 
-    text_labels = ["morning routine", "on the move", "settling in", "wrapping up", None, None, None, None]
+    text_labels = [
+        "6:00AM\nGet Up\n🥱",
+        "6:30AM\nOn my way\n❄️",
+        "8:30AM\nSubway\n🚇",
+        "9:00AM\nOut of Subway\n😊",
+        "9:00AM\nAt the office\n💻",
+        "12:00PM\nLunch break\n🍜",
+        "4:00PM\nWrapping up\n📦",
+        "6:30PM\nHeading home\n🌆",
+    ]
+    # Stub indoor/outdoor hints for transitions
+    _indoor_keywords = {"office", "desk", "indoor", "room", "home", "kitchen"}
+    _prev_indoor = None
 
     for i, shot in enumerate(included):
         if accumulated >= target_duration:
@@ -277,6 +325,20 @@ def _stub_edit_plan(
         if clip_dur < 0.5:
             continue
         label = text_labels[i % len(text_labels)]
+        desc = shot.get("description", "").lower()
+        is_indoor = any(kw in desc for kw in _indoor_keywords)
+
+        # Transition on indoor/outdoor switch
+        transition = None
+        if _prev_indoor is not None and is_indoor != _prev_indoor:
+            transition = "crossfade"
+        _prev_indoor = is_indoor
+
+        # Speed up long indoor clips
+        speed = 1.0
+        if is_indoor and clip_dur > 10.0:
+            speed = 2.0
+
         intervals.append(EditInterval(
             source_file=shot.get("source_file", source),
             start=start,
@@ -285,8 +347,12 @@ def _stub_edit_plan(
             text_overlay=label,
             text_start_offset=0.5,
             text_duration=2.0,
+            transition=transition,
+            transition_duration=0.5,
+            speed=speed,
         ))
-        accumulated += clip_dur
+        # Account for speed in accumulated time
+        accumulated += clip_dur / speed
 
     total = round(sum(iv.end - iv.start for iv in intervals), 2)
     return EditPlan(

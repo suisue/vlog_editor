@@ -3,11 +3,11 @@
 Two pipeline modes:
 
   LLM mode (default when ANTHROPIC_API_KEY is set):
-    ingest → llm_style_extractor → llm_video_scanner → llm_edit_planner → render
+    ingest → dedup → style_extract (cached) → video_scan → edit_plan → render
     No transcription needed. Works for visual-only, music-backed content.
 
   Heuristic mode (--no-llm flag, or no API key):
-    ingest → transcribe → style_extractor → beat_planner → subtitle_styler → render
+    ingest → dedup → transcribe → style_extract → beat_plan → subtitle → render
     Falls back to speech-based segmentation. Requires raw footage with audio.
 
 Cross-system note:
@@ -28,6 +28,8 @@ from shared.utils.logging import get_logger
 
 from .ingest import load_example_videos, load_raw_footage
 from .render import render_edited_video
+from .skills.dedup import deduplicate_footage
+from .skills.style_cache import get_cached_style, save_style_cache
 
 logger = get_logger(__name__)
 
@@ -65,9 +67,14 @@ def run_pipeline(
     example_files = load_example_videos(examples_dir)
     raw_files = load_raw_footage(raw_dir)
 
+    # --- Stage 1b: Dedup ---
+    logger.info("=== Stage 1b: Footage Dedup ===")
+    footage_clips = deduplicate_footage(raw_files)
+
     if use_llm:
         edit_plan, captions_path, transcript_path, style_path = _run_llm_pipeline(
-            example_files, raw_files, output_dir, target_duration, stub_llm
+            example_files, raw_files, output_dir, target_duration, stub_llm,
+            examples_dir=examples_dir, footage_clips=footage_clips,
         )
     else:
         edit_plan, captions_path, transcript_path, style_path = _run_heuristic_pipeline(
@@ -120,13 +127,29 @@ def run_pipeline(
 # LLM pipeline
 # ---------------------------------------------------------------------------
 
-def _run_llm_pipeline(example_files, raw_files, output_dir, target_duration, stub):
+def _run_llm_pipeline(
+    example_files, raw_files, output_dir, target_duration, stub,
+    examples_dir=None, footage_clips=None,
+):
     from .llm_style_extractor import llm_extract_style
     from .llm_video_scanner import llm_scan_footage
     from .llm_edit_planner import llm_plan_edit, edit_plan_to_srt
+    from .skills.dedup import get_safe_intervals
 
+    # --- Style extraction with caching ---
     logger.info("=== Stage 2 (LLM): Style Extraction ===")
-    style_profile, style_notes = llm_extract_style(example_files, stub=stub)
+    cached = None
+    if examples_dir and not stub:
+        cached = get_cached_style(examples_dir)
+
+    if cached:
+        style_profile, style_notes = cached
+        logger.info("Using cached style profile (examples unchanged)")
+    else:
+        style_profile, style_notes = llm_extract_style(example_files, stub=stub)
+        if examples_dir and not stub:
+            save_style_cache(examples_dir, style_profile, style_notes)
+
     style_path = output_dir / "style_profile.json"
     save_json(style_profile, style_path)
 
@@ -135,9 +158,17 @@ def _run_llm_pipeline(example_files, raw_files, output_dir, target_duration, stu
     shot_path = output_dir / "shot_list.json"
     save_json(shot_list, shot_path)
 
+    # Build skip-regions hint for the planner
+    skip_hints: dict[str, list[tuple[float, float]]] = {}
+    if footage_clips:
+        for clip in footage_clips:
+            if clip.skip_regions:
+                skip_hints[str(clip.path)] = clip.skip_regions
+
     logger.info("=== Stage 4 (LLM): Edit Planning ===")
     edit_plan = llm_plan_edit(
-        style_profile, style_notes, shot_list, raw_files, target_duration, stub=stub
+        style_profile, style_notes, shot_list, raw_files, target_duration,
+        stub=stub, skip_regions=skip_hints,
     )
 
     logger.info("=== Stage 5 (LLM): Generating Captions from Text Overlays ===")

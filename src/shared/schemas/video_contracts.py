@@ -51,6 +51,11 @@ class EditInterval(BaseModel):
     text_overlay: str | None = None          # text to display over this clip
     text_start_offset: float = 0.5           # seconds after clip start to show text
     text_duration: float = 2.0               # how long the text stays visible
+    # Transition to apply BEFORE this clip (e.g. "crossfade", "fade_black", null)
+    transition: str | None = None
+    transition_duration: float = 0.5         # seconds for the transition
+    # Speed multiplier: 1.0 = normal, 2.0 = 2x fast, 0.5 = slow-mo
+    speed: float = 1.0
 
 
 class EditPlan(BaseModel):
